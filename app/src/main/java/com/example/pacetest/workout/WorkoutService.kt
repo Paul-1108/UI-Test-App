@@ -5,7 +5,12 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.SystemClock
+import android.os.VibrationEffect
+import android.os.Vibrator
 import android.util.Log
+import androidx.core.app.NotificationCompat
+import androidx.wear.ongoing.OngoingActivity
+import com.example.pacetest.R
 import com.example.pacetest.presentation.MainActivity
 import com.example.pacetest.sensors.*
 import kotlinx.coroutines.*
@@ -16,11 +21,19 @@ import kotlinx.coroutines.sync.withLock
 
 class WorkoutService : Service() {
     companion object {
+        private const val NOTIFICATION_ID = 1
         const val PREPARE = "prepare"
         const val START = "start"
         const val STOP = "stop"
+        const val SWITCH = "switch"
+        const val RESET = "reset"
+        var selection = WorkoutConfig()
         private val current = MutableStateFlow(SensorState())
         val state = current.asStateFlow()
+        fun reset() {
+            if (current.value.phase in setOf(Phase.IDLE, Phase.FINISHED, Phase.ERROR))
+                current.value = SensorState(config = selection)
+        }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -47,7 +60,7 @@ class WorkoutService : Service() {
                 try {
                     when (action) {
                         PREPARE -> if (sensors == null) {
-                            current.value = SensorState(Phase.PREPARING, Gps.SEARCHING)
+                            current.value = SensorState(Phase.PREPARING, Gps.SEARCHING, selection)
                             val manager = HealthServicesManager(applicationContext, current) {
                                 execute(it)
                             }
@@ -64,6 +77,12 @@ class WorkoutService : Service() {
                             timeout?.cancel()
                             current.value = current.value.copy(phase = Phase.STARTING)
                             sensors?.start()
+                        }
+                        SWITCH -> if (current.value.phase == Phase.ACTIVE && current.value.config.hyrox) {
+                            sensors?.switchPhase()
+                            getSystemService(Vibrator::class.java).vibrate(
+                                VibrationEffect.createOneShot(65, VibrationEffect.DEFAULT_AMPLITUDE)
+                            )
                         }
                         STOP -> {
                             if (sensors == null) return@withLock finish(null)
@@ -95,7 +114,7 @@ class WorkoutService : Service() {
         sensors = null
         val last = current.value
         current.value = when {
-            error != null -> SensorState(Phase.ERROR, error = error)
+            error != null -> SensorState(Phase.ERROR, config = last.config, error = error)
             last.startedAt == null -> SensorState()
             else -> last.copy(phase = Phase.FINISHED, gps = Gps.OFF,
                 stoppedAt = last.stoppedAt ?: SystemClock.elapsedRealtime())
@@ -111,14 +130,24 @@ class WorkoutService : Service() {
         )
         val open = PendingIntent.getActivity(this, 0,
             Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
-            PendingIntent.FLAG_IMMUTABLE)
-        val notification = Notification.Builder(this, channel)
-            .setSmallIcon(android.R.drawable.ic_menu_mylocation)
-            .setContentTitle("PaceTest · Sensoren aktiv")
-            .setContentText("Zur Messung zurückkehren")
-            .setContentIntent(open).setOngoing(true).build()
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val notification = NotificationCompat.Builder(this, channel)
+            .setSmallIcon(R.drawable.ic_workout)
+            .setCategory(NotificationCompat.CATEGORY_WORKOUT)
+            .setContentTitle("PaceTest")
+            .setContentText("Zurück zum Training")
+            .setOnlyAlertOnce(true)
+            .setContentIntent(open)
+            .setOngoing(true)
+        // Wear OS uses the touch intent to keep the workout activity on screen.
+        OngoingActivity.Builder(applicationContext, NOTIFICATION_ID, notification)
+            .setStaticIcon(R.drawable.ic_workout)
+            .setTouchIntent(open)
+            .build()
+            .apply(applicationContext)
         val health = if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_HEALTH else 0
-        startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION or health)
+        startForeground(NOTIFICATION_ID, notification.build(),
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION or health)
     }
 
     override fun onDestroy() {

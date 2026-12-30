@@ -4,9 +4,24 @@ import android.Manifest.permission
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import com.example.pacetest.workout.Lap
+import com.example.pacetest.workout.WorkoutConfig
 
-val pulsePermission = if (Build.VERSION.SDK_INT >= 36)
+val pulsePermission get() = pulsePermissionFor(Build.VERSION.SDK_INT)
+
+fun pulsePermissionFor(sdk: Int) = if (sdk >= 36)
     "android.permission.health.READ_HEART_RATE" else permission.BODY_SENSORS
+
+fun missingPermissions(extended: Boolean, askedPulse: Boolean, sdk: Int,
+                       has: (String) -> Boolean): List<String> = buildList {
+    if (!has(permission.ACCESS_FINE_LOCATION)) {
+        add(permission.ACCESS_COARSE_LOCATION)
+        add(permission.ACCESS_FINE_LOCATION)
+    }
+    if (!has(permission.ACTIVITY_RECOGNITION)) add(permission.ACTIVITY_RECOGNITION)
+    val pulse = pulsePermissionFor(sdk)
+    if (extended && !askedPulse && !has(pulse)) add(pulse)
+}
 
 fun Context.granted(name: String) = checkSelfPermission(name) == PackageManager.PERMISSION_GRANTED
 
@@ -19,6 +34,8 @@ enum class Gps(val label: String) {
 data class SensorState(
     val phase: Phase = Phase.IDLE,
     val gps: Gps = Gps.OFF,
+    val config: WorkoutConfig = WorkoutConfig(),
+    val lap: Lap? = null,
     val meters: Double? = null,
     val bpm: Int? = null,
     val pulseAt: Long = 0,

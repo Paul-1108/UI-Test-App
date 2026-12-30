@@ -40,7 +40,9 @@ android {
 }
 
 dependencies {
+    testImplementation(libs.junit)
     implementation(libs.health.services)
+    implementation(libs.wear.ongoing)
     implementation(libs.lifecycle.runtime.compose)
     implementation(libs.play.services.wearable)
     implementation(platform(libs.compose.bom))

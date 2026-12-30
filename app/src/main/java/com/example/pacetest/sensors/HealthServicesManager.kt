@@ -3,6 +3,7 @@ package com.example.pacetest.sensors
 import android.content.Context
 import android.os.SystemClock
 import android.util.Log
+import com.example.pacetest.workout.CheckpointTracker
 import androidx.health.services.client.ExerciseUpdateCallback
 import androidx.health.services.client.HealthServices
 import androidx.health.services.client.data.*
@@ -30,6 +31,30 @@ class HealthServicesManager(
     private var hasIntervals = false
     private var lastIntervalEnd = -1L
     private var intervalMeters = 0.0
+    private var tracker: CheckpointTracker? = null
+    private var totalOnly = false
+    private var lastTotal = 0.0
+    private var totalTime = 0L
+
+    fun switchPhase() {
+        val active = tracker ?: return
+        active.switch(SystemClock.elapsedRealtime())
+        state.value = state.value.copy(lap = active.lap)
+        Log.d("PaceTest", "Phase: ${active.lap}")
+    }
+
+    private fun begin(at: Long): CheckpointTracker {
+        return tracker ?: CheckpointTracker(state.value.config, at).also {
+            tracker = it
+            totalTime = at
+        }
+    }
+
+    private fun measure(from: Long, end: Long, delta: Double) {
+        tracker?.add(from, end, delta, state.value.gps == Gps.WATCH)?.forEach {
+            Log.d("PaceTest", "Line: $it")
+        }
+    }
 
     private suspend fun status() = withContext(Dispatchers.IO) {
         client.getCurrentExerciseInfoAsync().get(10, TimeUnit.SECONDS).exerciseTrackedStatus
@@ -59,7 +84,8 @@ class HealthServicesManager(
         hasIntervals = DataType.DISTANCE in types
         if (!hasTotal && !hasIntervals) throw SensorError("Distanz nicht verfügbar")
         if (DataType.LOCATION !in types) throw SensorError("GPS nicht unterstützt")
-        val pulse = context.granted(pulsePermission) && DataType.HEART_RATE_BPM in types
+        val pulse = state.value.config.extended && context.granted(pulsePermission) &&
+            DataType.HEART_RATE_BPM in types
         state.value = state.value.copy(pulseEnabled = pulse)
 
         attached = true
@@ -101,7 +127,7 @@ class HealthServicesManager(
             client.startExerciseAsync(config).get(15, TimeUnit.SECONDS)
         }
         if (state.value.phase == Phase.STARTING)
-            state.value = state.value.copy(phase = Phase.ACTIVE, startedAt = start)
+            state.value = state.value.copy(phase = Phase.ACTIVE, startedAt = start, lap = begin(start).lap)
     }
 
     suspend fun stop() {
@@ -166,12 +192,14 @@ class HealthServicesManager(
                 next = next.copy(bpm = it.value.toInt(), pulseAt = at)
             }
         }
-        if (next.startedAt != null) {
-            // DISTANCE contains deltas. Only sum them if the device lacks DISTANCE_TOTAL.
+        next.startedAt?.let { start ->
+            val active = begin(start)
+            // Prefer boot-relative intervals, including every point of a batched update.
             for (point in data.getData(DataType.DISTANCE).sortedBy { it.endDurationFromBoot }) {
                 val end = point.endDurationFromBoot.toMillis()
                 if (end <= lastIntervalEnd || !point.value.isFinite() || point.value < 0) continue
                 lastIntervalEnd = end
+                if (!totalOnly) measure(point.startDurationFromBoot.toMillis(), end, point.value)
                 Log.d("PaceTest", "delta=${point.value}m endBootMs=$end receivedBootMs=$received")
                 if (!hasTotal) {
                     intervalMeters += point.value
@@ -180,10 +208,21 @@ class HealthServicesManager(
             }
             data.getData(DataType.DISTANCE_TOTAL)?.let {
                 if (it.total.isFinite() && it.total >= 0) {
+                    // Pick one source for the entire workout to avoid counting metres twice.
+                    if (lastIntervalEnd < 0 && it.total > 0) totalOnly = true
+                    if (totalOnly) {
+                        val end = received + (it.end.toEpochMilli() - System.currentTimeMillis())
+                        if (end > totalTime && end <= received + 1000 && it.total >= lastTotal) {
+                            measure(totalTime, end, it.total - lastTotal)
+                            totalTime = end
+                            lastTotal = it.total
+                        }
+                    }
                     next = next.copy(meters = it.total)
                     Log.d("PaceTest", "total=${it.total}m endUtc=${it.end} receivedBootMs=$received")
                 }
             }
+            next = next.copy(lap = active.lap)
         }
         state.value = next
         if (status.isEnded) {
